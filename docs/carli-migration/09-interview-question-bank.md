@@ -16,6 +16,28 @@
 > "tell-me-about-a-hard-bug" question can be routed to it. Have it ready in a
 > 90-second version and a 5-minute version.
 
+### How to read this bank
+
+Questions fall into three kinds, and it's worth knowing which you're answering:
+
+| Kind | Sections | What it proves |
+|---|---|---|
+| **Project-specific** — only make sense for this system | A, B (most), K2, L | That you did the work and understood it |
+| **Stack-specific** — the chosen technology's behaviour decides the answer | **N**, parts of D, E, G | That you've *run* this stack, not just chosen it |
+| **Fundamentals** — asked in any Spring/Postgres role | C, F, H, I, J | Baseline competence |
+
+Every fundamentals answer here is **anchored to a real decision or defect from
+this migration** rather than answered in the abstract. That is deliberate: an
+interviewer hearing the textbook answer to "why didn't my transaction roll back"
+learns you've read the docs; one hearing it tied to twelve `COMMIT`s in a single
+package learns you've debugged it. Where an answer is genuinely generic, the
+anchor is the honest part — say what you actually did, not what you'd do in
+theory.
+
+Two answers deliberately cross-reference each other and should be read as a
+pair: **J2** (connection pool sizing) and **N1** (virtual threads). N1 supersedes
+J2's reasoning without changing its conclusion, and the follow-up is likely.
+
 **Contents**
 
 - [A. Migration strategy](#a-migration-strategy--decision-making)
@@ -30,6 +52,7 @@
 - [J. Scaling scenarios](#j-scaling-scenarios)
 - [K. Frontend](#k-frontend)
 - [K2. Legacy code archaeology & remediation](#k2-legacy-code-archaeology--remediation) ← *strongest material*
+- [N. Stack-specific deep dive](#n-stack-specific-deep-dive) ← *Java 21, Aurora, EKS, Debezium, jOOQ*
 - [L. Behavioural & judgement](#l-behavioural--judgement)
 - [M. Questions to ask them](#m-questions-to-ask-them)
 
@@ -411,8 +434,20 @@ inert. No warning, no error; it just doesn't work.
 
 Fixes: move the method to a different bean (preferred — it usually indicates a
 missing collaborator), self-inject, use `TransactionTemplate`, or switch to
-AspectJ weaving. This was a codified rule in our transaction guidelines because
-it's invisible in code review.
+AspectJ weaving.
+
+I'd flag *why* we codified this as an explicit rule rather than trusting people
+to know it. It's the same failure shape as the two worst defects we migrated
+away from: a guard that **looks** present, does nothing, and fails silently. The
+legacy compare-and-swap tested `cursor%FOUND` instead of `SQL%ROWCOUNT`, so it
+read like a race guard and wasn't one. The `WHEN OTHERS` blocks read like error
+handling and swallowed everything. An inert `@Transactional` is the Java version
+of exactly that pattern — visually reassuring, functionally absent, and invisible
+in code review.
+
+So we banned self-invocation of transactional methods with an ArchUnit test
+rather than a style guide. After spending a migration untangling silent guards,
+adding a new class of them was not acceptable.
 
 ---
 
@@ -454,6 +489,20 @@ instead.
 
 `NESTED` — savepoints. Avoided; poor support and confusing semantics.
 
+The reason I can be this specific about `REQUIRES_NEW` is that it's the natural
+place to put the idempotency claim, and I worked through why it's wrong. If the
+claim commits independently and the business work then fails, the key is
+permanently marked done for an operation that never happened — every subsequent
+retry replays a fabricated success. That's strictly worse than no idempotency
+layer. So the claim runs in the caller's transaction and disappears on rollback,
+which means the table records *outcomes*, not *attempts* (see **B4**).
+
+Worth adding that the legacy system's problem was the opposite extreme: 12
+commits in one package, five inside `complete_inspection` alone, so a single
+logical operation was spread across five transactions with no way to recover a
+partial failure. Propagation isn't an academic topic here — getting it wrong is
+what that code did.
+
 ---
 
 **C4. Where's your transaction boundary and why?**
@@ -489,6 +538,16 @@ The real fix is to **fetch what you need explicitly** — `@EntityGraph`, a
 so nothing lazy escapes. We set `open-in-view=false` explicitly, which turns
 these into loud failures in development rather than quiet connection-hold
 problems in production.
+
+That setting mattered more than usual on this project. The read path we were
+replacing was a single set-based PL/SQL call, and the inspection tree is header
+→ ~40 steps → ~3 operations each → ~2 parts each. With `open-in-view` on,
+lazy-loading that graph during serialization would have produced roughly 400
+queries and *worked* — passing every functional test while being far slower than
+the procedure it replaced. The migration's whole credibility rested on not
+regressing latency, so we needed that failure to be loud. Turning it off, plus a
+test asserting query counts on the critical reads, is how we made an N+1 break
+the build instead of the SLO (see **E2**).
 
 ---
 
@@ -613,6 +672,16 @@ folklore.
 For the outbox specifically, the better answer is that rows are deleted after
 publish, so the table stays small — but that makes aggressive autovacuum settings
 *more* important, not less, because it's pure churn.
+
+Two things make this concrete rather than theoretical on this system. First, the
+long-transaction hazard is not hypothetical — Debezium's default initial snapshot
+holds exactly the kind of long-running read that blocks cleanup database-wide,
+which is one of the reasons we use incremental snapshots (**N6**). Second, we
+inherited a partitioning decision that helps here: `inspection_detail` is range
+partitioned by month and detached after 24 months, so the historical bulk is
+never vacuumed at all — old partitions are read-only and eventually detached
+rather than continuously maintained. Partitioning is usually pitched as a query
+optimisation; on a high-churn table its vacuum story is at least as valuable.
 
 ---
 
@@ -906,6 +975,20 @@ defends against CSRF on the redirect.
 Not implicit flow: deprecated in OAuth 2.1, tokens in the URL fragment leaking
 into history and `Referer`, no refresh token, no client authentication.
 
+Context worth giving, because it explains why we were rigorous about a flow most
+teams configure once and forget: we were replacing **no authentication at all**.
+Identity was an HTTP header — `userName: someone@carvana.com` — written straight
+into `CREATED_BY` and used for attribution on estimate approvals. Any caller who
+could reach the endpoint could be anyone.
+
+That changes how you roll out. We couldn't flip from an unauthenticated header to
+enforced JWT in one release, because nothing told us who was actually calling the
+API — 64 ORDS modules and five years of history means there is always a forgotten
+scheduled job. So authentication migrated in three stages ahead of everything
+else: validate-if-present while still trusting the header, then require a token
+but only warn on mismatch, then enforce. The shadow stage existed purely to
+enumerate callers (see **H5**).
+
 ---
 
 **H2. Where do you store tokens in a SPA? This is contested — defend your choice.**
@@ -1007,6 +1090,17 @@ One detail: the migration job connects **directly** to the writer, bypassing
 PgBouncer, because Flyway needs session-level advisory locks and those don't
 survive transaction-pooling mode.
 
+The decision that actually shaped our Flyway layout, though, was **repeatable
+migrations for database functions**. We kept a small set of PL/pgSQL functions
+where the work was genuinely set-based (ADR-001), and the strongest objection to
+database logic — beyond testability — is that it gets deployed by someone running
+DDL rather than by an artifact. Nobody knows which version is live. Putting
+functions and views in `R__` files, which re-run whenever their checksum changes,
+makes them ordinary source: edited in git, reviewed in a PR, deployed by the same
+job as everything else. That convention is what let me argue for keeping any
+logic in the database at all without reproducing the original system's deployment
+problem.
+
 ---
 
 **I2. Rename a column with zero downtime.**
@@ -1085,6 +1179,12 @@ than a queue inside the database, because at least you can observe and shed it.
 PgBouncer's transaction mode breaks session-scoped features — `SET`, session
 advisory locks, `LISTEN/NOTIFY`, server-side prepared statements — so
 `prepareThreshold=0` on the JDBC URL, and Flyway connects directly.
+
+> **If they follow up with "but you're on Java 21 — doesn't Loom change this?"**
+> — see **N1**. Short version: virtual threads remove the *thread* constraint,
+> not the *connection* constraint, so the sizing above is unchanged. What
+> improves is where the queue forms and what it costs. Have that ready; it is
+> the most likely follow-up to this question on a 2026 stack.
 
 ---
 
@@ -1365,6 +1465,367 @@ requests and responses.** Shadow mode was already running both implementations
 against production traffic for diffing, so the observed contract was a free
 by-product. Traffic doesn't lie about what the contract is; an export from a
 low-code tool sometimes does.
+
+---
+
+## N. Stack-specific deep dive
+
+*Java 21 · Spring Boot 3 · Aurora PostgreSQL · MSK/Debezium · EKS · jOOQ · BFF.
+These are the questions an interviewer who has actually **run** this stack asks —
+where the chosen technology's specific behaviour, not general principle, decides
+the answer.*
+
+---
+
+**N1. You said 10 connections per pod. Java 21 has virtual threads — does that change your answer?**
+
+*Tests: whether you understand what Loom actually solves. The most likely
+"gotcha" question on a 2026 Spring Boot stack.*
+
+Not the way people usually expect, and it's worth being precise because the two
+constraints get conflated.
+
+Virtual threads remove the **thread** constraint. Under the old model, a request
+blocked on a database call held a platform thread — an OS thread, ~1MB of stack —
+so the Tomcat pool (200 threads) capped concurrency, and the fix was to avoid
+blocking. With `spring.threads.virtual.enabled=true`, a blocked virtual thread
+unmounts from its carrier and costs almost nothing. You can have 10,000 in-flight
+requests.
+
+But they do **not** remove the **connection** constraint. Postgres still forks a
+backend process per connection, and the CPU still can only run so many
+concurrently. The database is the scarce resource, and it was scarce for reasons
+that have nothing to do with how the JVM schedules threads.
+
+So the pool size stays roughly where it was. What changes is *where the queue
+forms and what it costs*: previously, requests queued for a platform thread and
+each waiting request consumed real memory. Now they queue for a connection, cheaply.
+That's a genuine improvement in overload behaviour — the app degrades more
+gracefully — but the throughput ceiling is unchanged, because it was always the
+database.
+
+The trap worth naming: virtual threads **pin** to their carrier thread inside
+`synchronized` blocks. Some older JDBC drivers and connection pools synchronize
+heavily, so a pinned virtual thread blocks a carrier thread and you get carrier
+starvation — worse than the platform-thread pool you replaced. Modern pgJDBC and
+HikariCP are fine, but it needs verifying with `-Djdk.tracePinnedThreads=full`
+before enabling it in production, not assumed.
+
+> This supersedes the connection-pool answer in **J2** where they appear to
+> conflict: J2's sizing arithmetic is still correct, but the reason is
+> "connections are scarce", not "threads are scarce."
+
+---
+
+**N2. Why not go reactive — WebFlux and R2DBC?**
+
+Considered and rejected, for three reasons specific to this workload.
+
+First, **virtual threads capture most of the benefit at a fraction of the cost.**
+The main argument for reactive was thread efficiency under blocking I/O, and
+Loom addresses that without asking the team to write everything in
+`Mono`/`Flux`.
+
+Second, **the ecosystem cost is real.** R2DBC has no mature JPA equivalent, jOOQ
+support is workable but less well-trodden, and — critically — the debugging story
+is much worse. Stack traces in reactive chains don't show you the logical call
+path. For a team moving *from PL/SQL* to Java, that's a steep second learning
+curve stacked on the first.
+
+Third, **the workload isn't a good fit.** Reactive pays off for high-fan-out I/O
+and streaming. This is a CRUD-and-workflow application with a few hundred
+concurrent internal users where the bottleneck is database contention. Reactive
+would move the bottleneck nowhere and make everything harder to read.
+
+What I'd give up by not going reactive: genuine backpressure semantics, and
+better efficiency if we later add a high-fan-out aggregation endpoint. If that
+arrives, it can be one reactive service rather than a whole reactive codebase.
+
+---
+
+**N3. Aurora fails over mid-request. What happens?**
+
+The writer is promoted from a replica, typically in 30–60 seconds (usually under
+30 with the cluster endpoint). Concretely:
+
+**In-flight transactions are lost.** Any open transaction on the old writer is
+rolled back — there is no transparent continuation. Connections in the pool are
+now pointing at an instance that is either gone or has become a reader, and
+writes against it fail with a read-only error. HikariCP won't notice until it
+tries to use them.
+
+What we do about it:
+
+- Connect via the **cluster endpoint**, not an instance endpoint, so DNS follows the promotion. Set a short JDBC `socketTimeout` — otherwise a connection to a vanished instance can hang far longer than the failover itself.
+- Use the **AWS JDBC Driver for PostgreSQL**, which monitors cluster topology and fails over faster than DNS TTL allows. Worth the non-standard driver specifically for this.
+- Configure HikariCP `validationTimeout` and a connection test so stale connections are evicted rather than handed out.
+- **Idempotency keys make the client retry safe** — this is where §3.5 earns its cost outside the double-click case. A failover mid-`complete-inspection` means the client retries with the same key; if the transaction had committed before the failover, the stored response replays; if it hadn't, the work re-executes correctly.
+
+The honest limitation: a 30-second write outage is visible to users regardless.
+We don't try to hide it — the UI surfaces a retryable error rather than pretending.
+
+---
+
+**N4. Why Aurora rather than RDS Postgres, or self-managed?**
+
+Aurora over RDS for the storage architecture: replicas share one distributed
+storage volume rather than replaying WAL, so replica lag is typically
+milliseconds instead of seconds, and adding a replica doesn't add write
+amplification. Given the read/write splitting in §4.5 and the read-your-own-writes
+problem in **J3**, low lag directly reduces how often the writer-pinning
+mitigation fires. Failover is also faster.
+
+What Aurora costs: more money, storage-based I/O billing that's harder to predict
+than provisioned IOPS, and a proprietary storage layer — so "we could move to
+self-managed Postgres" becomes a migration rather than a restore. Some extensions
+aren't available, which is why doc 04 rules out `pg_background` for the
+autonomous-transaction problem.
+
+Self-managed on EC2 was rejected on operational cost: we would own patching,
+backups, failover automation and replication for no functional gain, on a team
+with one platform engineer.
+
+---
+
+**N5. A rolling deploy is in progress. What happens to in-flight HTTP requests and Kafka consumers?**
+
+Two different problems that people usually only answer one of.
+
+**HTTP:** Kubernetes sends `SIGTERM` and removes the pod from the Service
+endpoints — but those are *concurrent*, so the kubelet may kill the pod while the
+load balancer still routes to it. Fix: a `preStop` hook that sleeps ~5 seconds so
+endpoint removal propagates before shutdown begins, plus Spring's
+`server.shutdown=graceful` and a `spring.lifecycle.timeout-per-shutdown-phase`
+that lets in-flight requests finish. `terminationGracePeriodSeconds` must exceed
+the sum, or the kubelet `SIGKILL`s mid-request.
+
+**Kafka:** this is the part that gets missed. A terminating consumer triggers a
+**group rebalance**, and during a rolling deploy of N pods you get N rebalances.
+Each one stops consumption for the whole group briefly, and any in-flight message
+whose offset wasn't committed is redelivered to whoever picks up the partition —
+which is precisely why consumers must be idempotent (§3.5), not merely as a
+theoretical property but as a routine consequence of deploying.
+
+Mitigations: `spring.kafka.listener.ack-mode: manual_immediate` so offsets commit
+promptly rather than in batches; a shutdown that lets the current poll finish
+before leaving the group; and **static group membership**
+(`group.instance.id`) with a `session.timeout.ms` longer than the pod restart
+window, so a restarting pod rejoins with its existing assignment instead of
+triggering a full reassignment.
+
+The trade-off with static membership: a genuinely dead pod isn't detected until
+the session timeout expires, so failure recovery is slower. For a rolling deploy
+that's the right trade; for a crash-looping pod it isn't.
+
+---
+
+**N6. Debezium's initial snapshot of a large table — what's the concern?**
+
+The default snapshot mode reads the entire table to establish a baseline before
+streaming changes. On a large table that means a long-running read transaction —
+which on the Postgres side blocks vacuum from reclaiming dead tuples for its
+duration (the long-transaction problem from **D6**), and on the Oracle source
+holds a read-consistent view that pressures undo.
+
+It's also all-or-nothing: a connector restart partway restarts the snapshot from
+the beginning.
+
+The answer is **incremental snapshots** (Debezium's signal-based
+`execute-snapshot`), which chunk the table and interleave chunks with ongoing
+streaming. Restartable, no single long transaction, and streaming isn't blocked
+waiting for the backfill. For our largest tables that's the difference between a
+maintenance window and a background task.
+
+Related decision: we snapshot into the `landing` schema, not `carli`
+(**ADR-004**), precisely so the snapshot isn't blocked by constraint violations
+on legacy data — a constraint failure mid-snapshot stalls the connector and lag
+grows unbounded.
+
+---
+
+**N7. The Debezium connector dies and the offsets are lost. Now what?**
+
+Depends what "lost" means, and the distinction matters:
+
+**Offsets lost but the replication slot survives:** the slot has retained WAL from
+the last confirmed position, so restarting the connector resumes from there.
+Some events are re-delivered — fine, consumers are idempotent.
+
+**The replication slot was dropped:** unrecoverable by streaming, because Postgres
+has since recycled that WAL. You need a fresh snapshot, or a bounded incremental
+snapshot over the affected time range if you can establish one.
+
+The failure to actually worry about is the opposite one: **an orphaned slot**. If
+a connector stops but its slot remains, Postgres retains WAL indefinitely waiting
+for a consumer that never returns — and fills the disk. That's a database outage
+caused by a stopped connector, which is a genuinely surprising failure mode.
+
+So: alarm on `pg_replication_slots.confirmed_flush_lsn` lag and on slot
+inactivity, not just on connector health. Slot lag is the leading indicator; disk
+full is the lagging one.
+
+---
+
+**N8. `SECURITY DEFINER` vs `SECURITY INVOKER` — and why does `SET search_path` matter?**
+
+`INVOKER` (the default) runs with the caller's privileges; `DEFINER` runs with the
+function owner's. `DEFINER` is how you grant narrow, controlled access to
+something a caller can't touch directly.
+
+The attack it enables: unqualified object names inside the function resolve
+through the **caller's** `search_path`. So if a `DEFINER` function references
+`inspection_header` unqualified, a caller who can create objects puts a
+`inspection_header` in a schema earlier in their path, and the function operates
+on the attacker's table **with the owner's privileges**.
+
+Hence, on every function:
+
+```sql
+SECURITY INVOKER
+SET search_path = carli, pg_temp
+```
+
+Pinning the path makes resolution independent of the caller. `pg_temp` goes
+**last** — if it's first, a temporary table can shadow a real one, which is the
+same attack by another route.
+
+The policy in doc 04: `INVOKER` by default; `DEFINER` only with a stated reason
+and always with a pinned `search_path`. Given this codebase's history with
+unvalidated input (**D-11**), defaulting to the less privileged option is the
+right posture.
+
+---
+
+**N9. Why is `fn_get_inspection_steps` marked `STABLE`, and when would that be wrong?**
+
+Volatility tells the planner what it may assume:
+
+- `IMMUTABLE` — same inputs always give the same result, forever. Can be constant-folded at plan time and used in an index expression.
+- `STABLE` — constant within a single statement, but may change between statements. Can read the database.
+- `VOLATILE` (the default) — may return anything, may have side effects. The planner must call it per row.
+
+`STABLE` is correct for that function because it reads tables but writes nothing.
+The practical payoff: the planner can evaluate it once for a scan rather than
+per row, and it becomes eligible for parallel plans.
+
+Getting it wrong in either direction has consequences. Marking something
+`IMMUTABLE` that reads a table is the dangerous error — the result can be folded
+into a cached plan or an index, and the index silently disagrees with the data.
+Leaving something `VOLATILE` that isn't is merely slow: the planner calls it per
+row and can't parallelise.
+
+There's also a related detail from doc 04: writing the function in
+`LANGUAGE sql` rather than `plpgsql` where the body is a single statement lets
+the planner **inline** it, so it participates in the surrounding query's plan
+instead of being an opaque call. That is often a larger win than the volatility
+marking.
+
+---
+
+**N10. jOOQ generates code from the schema, and Flyway creates the schema. How does that work in CI?**
+
+The chicken-and-egg is real: codegen needs a database, and the database is
+defined by migrations that live in the same build.
+
+The sequence: Testcontainers starts a Postgres, Flyway runs the migrations
+against it, jOOQ generates from the resulting schema, then compilation proceeds.
+Bound to the `generate-sources` phase so it happens before `compile`.
+
+Two decisions worth stating.
+
+**Generated code is not committed.** It's a build artifact; committing it invites
+drift between the checked-in classes and the migrations. The cost is a slower
+clean build, mitigated by container reuse and a build cache.
+
+**This gives compile-time schema verification for free**, which is the real
+argument for jOOQ over hand-written SQL. Drop a column in a migration and every
+query referencing it fails to *compile* — you find it in CI rather than at
+runtime. Against the ~40-table model here, with an ongoing migration renaming
+things, that's worth the build complexity.
+
+---
+
+**N11. You use JPA and jOOQ in the same transaction. Do they see each other's writes?**
+
+Only if you're careful, and this is a genuine trap.
+
+Both must use the **same** `DataSource` and participate in the same Spring
+transaction — jOOQ's `DSLContext` configured with a
+`TransactionAwareDataSourceProxy`, or it will open its own connection, run in a
+separate transaction, and not see the JPA writes at all.
+
+Even then: **Hibernate defers writes until flush.** So a jOOQ query issued after
+a JPA `save()` but before a flush executes against a database that hasn't seen
+the insert. JPA flushes before its *own* queries, but it has no idea jOOQ exists.
+
+Two options. Either call `entityManager.flush()` explicitly before the jOOQ read,
+which works but couples the layers in an easy-to-forget way. Or — what we do —
+**don't mix them within a single use case.** Writes go through JPA, complex reads
+go through jOOQ, and a use case doesn't jOOQ-read something it just JPA-wrote.
+Where a read-after-write really is needed, it reads from the in-memory aggregate,
+which is authoritative anyway.
+
+That's the practical answer to "why have a rule about which tool goes where" —
+it's not tidiness, it's avoiding this exact class of bug.
+
+---
+
+**N12. Where does the BFF keep sessions, and what breaks with multiple pods?**
+
+In Redis — a **separate instance** from the cache cluster, for the reason in
+§6.4: the cache runs `allkeys-lru`, and evicting a session under memory pressure
+logs a user out at random. Session state isn't reconstructible, so it doesn't
+belong in an eviction-policy cache.
+
+Spring Session handles the plumbing. The alternative — sticky sessions at the load
+balancer — was rejected: it survives neither a rolling deploy nor a pod eviction,
+and it makes scaling uneven.
+
+The subtle failure is the **refresh race.** Two concurrent requests both find the
+access token expired and both try to refresh. With Okta's refresh-token rotation,
+the first refresh invalidates the token the second is using, so the second fails
+and the user is logged out — intermittently, under concurrency, which makes it
+miserable to reproduce.
+
+Fix: a short-lived distributed lock around refresh, keyed by session. The loser
+waits and re-reads the refreshed token rather than refreshing again. This is a
+legitimate use of a Redis lock under the **B6** rule — a rare double-refresh is
+a recoverable annoyance, not a correctness violation.
+
+---
+
+**N13. Does the React UI do optimistic updates? What happens on a 412?**
+
+Selectively, and the 412 case is exactly why.
+
+For low-stakes, high-frequency edits — toggling an inspection step result —
+optimistic updates are worth it: the UI feels immediate and the failure is cheap
+to undo. TanStack Query's `onMutate` snapshots the cache, applies the change, and
+`onError` rolls back to the snapshot.
+
+But a 412 means *someone else changed this record*, so rolling back to the
+client's snapshot is wrong — that snapshot is stale too. The correct response is
+to discard local state entirely and refetch:
+
+```ts
+onError: (err, _vars, ctx) => {
+  if (err.status === 412) {
+    qc.invalidateQueries({ queryKey: key });     // refetch, don't restore
+    toast.warn('Updated by someone else. Reloaded.');
+  } else {
+    qc.setQueryData(key, ctx.previous);          // ordinary rollback
+  }
+}
+```
+
+And **no optimistic updates on `complete-inspection` or estimate approval.** Those
+create financial records and the server may legitimately answer 409 (someone else
+completed it). Showing a success the server hasn't confirmed, on an operation
+that commits money, is the wrong default — those endpoints show a pending state
+and wait.
+
+Knowing where to stop applying a technique is more of the answer here than
+knowing how to apply it.
 
 ---
 

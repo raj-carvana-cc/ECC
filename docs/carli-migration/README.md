@@ -23,7 +23,7 @@
 | **06** | [Caching, Kafka & Async](./06-caching-kafka-async.md) | Two-level cache, invalidation, outbox pattern, partitioning, DLQ, email notifications. |
 | **07** | [Frontend (React)](./07-frontend-react.md) | Fragment→feature mapping, data flow, the three backend contracts the UI must honour. Deliberately abstract. |
 | **08** | [Testing & Rollout](./08-testing-rollout.md) | Shadow/differential testing, test layers, observability, canary and decommissioning. |
-| **09** | [Interview Question Bank](./09-interview-question-bank.md) | ~80 questions with model answers across 14 areas, plus a 60-second architecture summary. |
+| **09** | [Interview Question Bank](./09-interview-question-bank.md) | **77 questions** with model answers across 15 areas — project-specific, stack-specific (Java 21, Aurora, EKS, Debezium, jOOQ) and fundamentals, every one anchored to a real decision from this migration. Plus a 60-second architecture summary. |
 | **10** | [Complete API Surface Catalogue](./10-api-surface-catalogue.md) | All **83 endpoints** mapped to target Spring routes, with phase, auth, idempotency and caching decisions each. The working backlog. |
 | **11** | [Deep Defect Analysis](./11-deep-defect-analysis.md) | Second exhaustive pass: **eight further defects (D-10…D-17)**, three more severe than anything in doc 01 — including a data-loss bug and an injection vector. |
 
