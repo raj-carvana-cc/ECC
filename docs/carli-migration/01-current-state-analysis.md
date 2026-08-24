@@ -72,17 +72,23 @@ no orchestration layer. All of it lives in the database.
 
 Observations that shape the target design:
 
-1. **Identity is a header string.** `userName` is passed as an HTTP header on
-   every mutating endpoint and written straight into `CREATED_BY` /
-   `LAST_UPDATED_BY`. There is no cryptographic binding between the caller and
-   that value.
-2. **Optimistic concurrency already exists** — `If-Match` is declared on
-   `saveInspection`, `startInspection`, `postEstimate`. This maps 1:1 onto JPA
-   `@Version`. The concept is already in the team's vocabulary; the migration
-   makes it *enforced* rather than advisory.
-3. **`org` + `stockNo` are query params on nearly everything** — a natural
-   tenant/aggregate key. This becomes the partition key for Kafka and the cache
-   key prefix.
+1. **Identity is a header string.** `userName` is passed as an HTTP header (or a
+   query parameter — it varies) on every mutating endpoint and written straight
+   into `CREATED_BY` / `LAST_UPDATED_BY`. There is no cryptographic binding
+   between the caller and that value.
+2. **Optimistic concurrency exists, but only on 9 of 40 mutating endpoints
+   (22.5%)** — `If-Match` is declared on `saveInspection`, `startInspection`,
+   `postEstimate` and six others. It maps 1:1 onto JPA `@Version`, so the
+   concept is in the team's vocabulary. But coverage is sparse and, critically,
+   **`complete-inspection` is not among them** — the endpoint with the actual
+   race condition (D-1) has no concurrency control at the API layer either. So
+   this is not being *ported*; it is being *introduced* on 31 endpoints.
+   Full coverage table: [doc 11 §D-15](./11-deep-defect-analysis.md).
+3. **`org` + `stockNo` are query params on *most* things** — a natural
+   tenant/aggregate key, which becomes the Kafka partition key and cache key
+   prefix. But placement is inconsistent: both appear as **headers** on 15
+   endpoints each, and the vehicle identifier appears under four different
+   names. See [doc 11 §D-15](./11-deep-defect-analysis.md).
 4. **Versioned path segments already appear** (`/issueV2/`, `/vehiclePanelsV2`,
    `panelOperations` vs `/vehiclePanelsV2`) — evidence of in-place API evolution
    without a versioning strategy. The target gets explicit `/api/v1/`.
@@ -108,6 +114,13 @@ the basis of the frontend plan in doc 07.
 ---
 
 ## 1.3 Defect catalogue
+
+> **This is the first pass (D-1 … D-9), based on targeted reading of the
+> package body.** A second, exhaustive pass over the remaining code paths and
+> the complete 83-endpoint surface found **eight further defects (D-10 … D-17)**,
+> three of them more severe than anything below — including a data-loss bug and
+> an injection vector. It also corrects two figures in this document.
+> **See [doc 11 — Deep Defect Analysis](./11-deep-defect-analysis.md).**
 
 These are not hypothetical. Each is cited to a line number and each drives a
 specific decision in the target architecture.
@@ -269,9 +282,13 @@ as compromised and rotated regardless of the migration.
 
 ### D-4 (High) — Mid-procedure `COMMIT` breaks atomicity
 
-Nine `COMMIT` statements appear in the package body, including inside
-`complete_inspection` (line 3601: *"keep existing behavior (v5.51 in current
-code)"*, line 4020: *"v5.51 Added by Bipin"*).
+**12 live `COMMIT` statements** appear in the package body (13 including one
+commented out) — and **5 of them are inside `complete_inspection` alone**
+(lines 4619, 4949, 4970, 4982, 5004), plus line 3601: *"keep existing behavior
+(v5.51 in current code)"* and line 4020: *"v5.51 Added by Bipin"*.
+
+> Corrected in the second pass — [doc 11](./11-deep-defect-analysis.md) states
+> this originally as "nine", which counted only uppercase occurrences.
 
 A single logical operation — complete an inspection, create an estimate, update
 vehicle status, notify — is split across multiple transactions. A failure

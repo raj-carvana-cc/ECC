@@ -29,6 +29,7 @@
 - [I. Flyway & schema evolution](#i-flyway--schema-evolution)
 - [J. Scaling scenarios](#j-scaling-scenarios)
 - [K. Frontend](#k-frontend)
+- [K2. Legacy code archaeology & remediation](#k2-legacy-code-archaeology--remediation) ← *strongest material*
 - [L. Behavioural & judgement](#l-behavioural--judgement)
 - [M. Questions to ask them](#m-questions-to-ask-them)
 
@@ -1196,6 +1197,174 @@ A red error dialog would be technically accurate and wrong for the user. Plus
 `disabled` while pending as cheap client-side protection — never the only
 protection, since a flaky network, a second tab, or a determined user all bypass
 it. The server guarantees are what hold.
+
+---
+
+## K2. Legacy code archaeology & remediation
+
+*Questions arising from the second-pass findings ([doc 11](./11-deep-defect-analysis.md)).
+These are the strongest material in the bank — they are specific, verifiable, and
+show judgement under real constraints.*
+
+**K2-1. You found a bug that had been "fixed" four times. How do you approach code with that history?**
+
+The repeated-fix pattern is itself the diagnostic signal. When I saw v5.51 add
+cleanup, v5.53 add a guard, v5.53a add exception handling *for the guard*, and
+v5.54 add logging *for the cleanup*, that told me something specific: four
+changes had accreted *around* a mechanism without anyone verifying the mechanism
+itself. So I read the guard rather than the fixes.
+
+The general habit: when a defect recurs, stop fixing the symptom and go
+re-derive the invariant. Here the invariant was "exactly one request may
+transition this inspection to complete," and nothing in the code actually
+enforced it — the predicate was correct but its result was never inspected.
+
+The second thing that history gave me was a *test*. Four failed fixes over 13
+months meant the failure mode was well-documented in tickets even though it was
+unreproducible on demand. That's enough to write a deterministic concurrency
+test, which is what finally pinned it.
+
+---
+
+**K2-2. You found compensating deletes that destroy procurement data. Walk me through it and tell me what you did.**
+
+*This is the highest-signal story in the set.*
+
+Because the race created duplicate estimates, an earlier release had added code
+to delete the surplus ones — cascading across five tables, including
+`xxvps_po_distributions`, which holds purchase-order distributions. So
+procurement records were being deleted to tidy up after a concurrency bug.
+
+Two things made it worse. First, the two branches implement **opposite**
+retention policies: with exactly two duplicates it deletes the *lowest*
+`est_hdr_id`, keeping the newest; with three or more it deletes everything
+*above* the lowest, keeping the oldest. Contradictory, so at least one branch is
+wrong by definition, and both delete irreversibly. Second, the survivor is
+chosen purely by id ordering — not by which estimate had lines, approvals, or an
+actual purchase order against it. If a technician's twenty minutes of work
+happened to lose the id comparison, it was deleted.
+
+What I did, in order:
+
+1. **Treated it as a production incident, not a migration task.** I queried the historical log lines that a later release had added (`'Deleting child records%'`) to enumerate which `est_hdr_id`s had actually been deleted, and reconciled those against purchase-order records to establish whether real procurement data had been lost. That question has to be answered before anything else, and it's answerable today.
+2. **Fixed the root cause,** which made the cleanup unnecessary — with a correct compare-and-swap the second estimate cannot exist, so there is nothing to clean up.
+3. **Deleted the cleanup code rather than porting it.** That's the part I'd emphasise: it's not a feature, it's scar tissue. Porting it would have carried a data-loss bug into the new system and made it permanent.
+
+The lesson: compensating logic is a signal that an invariant isn't enforced
+upstream. Before you port compensation, ask what it's compensating for — and
+whether fixing that makes the compensation dead code.
+
+---
+
+**K2-3. You found a SQL injection vector. How did you handle disclosure and remediation?**
+
+Carefully, because it was in a live system and the fix could not wait for the
+migration.
+
+HTTP query parameters (`stockNo`, `org`) were string-concatenated into PL/SQL
+blocks that were then executed as `DBMS_SCHEDULER` jobs — three separate sites.
+The jobs run asynchronously under the schema owner's privileges, outside the
+request transaction, so injected code executes detached from any request-scoped
+control and after the response has been returned. And there was **no input
+validation anywhere** in the 7,200-line package — no `REGEXP_LIKE`, no
+`DBMS_ASSERT`, no `VALIDATE_CONVERSION`.
+
+The detail I'd point at: at one site, the *adjacent* interpolated value was
+correctly escaped with `REPLACE(x,'''','''''')` in the very same expression,
+while the HTTP-supplied value was not. So the idiom was known and inconsistently
+applied — the same signature as the rowcount bug.
+
+Handling it:
+
+1. **Reported through the security channel first**, with the three locations, the data flow from HTTP parameter to execution, and the privilege context — not a working exploit. The finding is the missing escaping; you don't need a weaponised payload to justify fixing it.
+2. **Stated exploitability honestly, including what I couldn't determine.** Stock numbers are numeric in practice, and I could not tell from the artifacts whether the ORDS layer constrained the parameter before it reached PL/SQL — the module definitions weren't in the export. That's the difference between "defence in depth is missing" and "there's a live path," and overstating it would have burned credibility.
+3. **Short-term patch:** validate at both layers, and escape at all three sites to match what one site already did.
+4. **Structural fix:** the pattern existed only because PL/SQL needed a way to defer work. The transactional outbox plus a Kafka consumer removes it — parameters travel as typed JSON fields and are never concatenated into executable text. **The vulnerability class is eliminated by the architecture rather than patched.**
+
+That last point is the one worth making generally: when a security finding and an
+architectural decision point the same way, the architecture argument gets much
+stronger. It stopped being "Kafka is nicer" and became "Kafka removes an
+injection class."
+
+---
+
+**K2-4. A "performance fix" turned out to be a hand-rolled materialized view. What was wrong with it?**
+
+It ran `TRUNCATE` on two tables, then rebuilt them in a loop over
+organizations. `TRUNCATE` is DDL, so it issues an **implicit commit** — meaning
+the emptying is immediately visible to every other session. Any user loading the
+inspection screen between the truncate and the end of the loop got missing or
+partial operation groups, silently. And because the truncate had already
+committed, a failure partway through left the tables permanently half-populated
+with no rollback available.
+
+There was also a latent `ORA-01722`: `ORDER BY TO_NUMBER(op_grp_code)` on a
+column that's treated as text elsewhere in the same statement. It works until
+the first alphanumeric operation group is created. The `ORDER BY` was pointless
+anyway — ordering rows inside an `INSERT ... SELECT` confers nothing on read
+order.
+
+Target: an actual materialized view with `REFRESH MATERIALIZED VIEW
+CONCURRENTLY`, which builds the new contents and swaps atomically without
+blocking readers and without an intermediate empty state. It requires a unique
+index, which is why that index isn't optional. Plus the Redis cache in front.
+
+What I like about this one as a story: the endpoint had been performance-tuned
+three separate times across two years. All three rounds were spent tuning SQL
+over master data that changes monthly and is identical for every user in an
+organization. Nobody had asked whether it needed recomputing at all. Two
+declarative statements replaced all of it.
+
+---
+
+**K2-5. The API had the same identifier under four names in three locations. Does that actually matter, or is it just untidy?**
+
+It matters, and specifically for three reasons beyond aesthetics.
+
+**Business identifiers in headers break observability.** On 15 endpoints the
+vehicle identifier was an HTTP header. That means the URL doesn't identify the
+resource: access logs and traces don't show which vehicle a request touched,
+requests aren't reproducible from a log line, HTTP caching can't key on it, and
+a proxy can't route or shard on it. When I wanted to answer "what happened to
+vehicle 2001873748," the data wasn't in the logs.
+
+**A verb in a header destroys authorization granularity.** Ten endpoints
+multiplexed several operations through one URL using an `action` header. You
+cannot write per-operation authorization when the URL doesn't identify the
+operation — so `@PreAuthorize` has to be coarse, and per-operation rate limits,
+metrics and audit all require parsing the header.
+
+**One endpoint declared the actor in two places at once.** `userName` appeared as
+both a query parameter and a header on the same delete operation, with no
+documented precedence. Whichever the binding reads, the other is silently
+ignored — so the recorded actor on a destructive operation may not be the actual
+actor.
+
+Practically: I kept the legacy shapes behind an adapter during strangler-fig so
+the existing client kept working, and exposed canonical resource-oriented paths
+to the new client. That adapter layer was work I hadn't costed initially, and I'd
+call that out as an estimation miss — I'd found it late, and it pushed the
+foundation phase from 6–8 weeks to 8–10.
+
+---
+
+**K2-6. You said the OpenAPI export was stale. How do you migrate against an untrustworthy contract?**
+
+You don't trust it — you observe the real one.
+
+Nine endpoints declared no parameters at all, and one documented endpoint
+required an `org` parameter in its PL/SQL that the spec didn't mention. Since the
+React client was going to be *generated* from that spec, an inaccurate spec
+would have produced a client that fails at runtime in ways typing can't catch.
+
+Two things. First, verify each contract against the ORDS module definitions —
+which, notably, weren't in the export I was given, so I flagged obtaining them
+as an explicit deliverable rather than assuming. Second, and more usefully:
+**capture real traffic during shadow mode and generate schemas from observed
+requests and responses.** Shadow mode was already running both implementations
+against production traffic for diffing, so the observed contract was a free
+by-product. Traffic doesn't lie about what the contract is; an export from a
+low-code tool sometimes does.
 
 ---
 

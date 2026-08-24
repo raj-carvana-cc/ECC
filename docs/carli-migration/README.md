@@ -23,7 +23,9 @@
 | **06** | [Caching, Kafka & Async](./06-caching-kafka-async.md) | Two-level cache, invalidation, outbox pattern, partitioning, DLQ, email notifications. |
 | **07** | [Frontend (React)](./07-frontend-react.md) | Fragment→feature mapping, data flow, the three backend contracts the UI must honour. Deliberately abstract. |
 | **08** | [Testing & Rollout](./08-testing-rollout.md) | Shadow/differential testing, test layers, observability, canary and decommissioning. |
-| **09** | [Interview Question Bank](./09-interview-question-bank.md) | ~70 questions with model answers across 13 areas, plus a 60-second architecture summary. |
+| **09** | [Interview Question Bank](./09-interview-question-bank.md) | ~80 questions with model answers across 14 areas, plus a 60-second architecture summary. |
+| **10** | [Complete API Surface Catalogue](./10-api-surface-catalogue.md) | All **83 endpoints** mapped to target Spring routes, with phase, auth, idempotency and caching decisions each. The working backlog. |
+| **11** | [Deep Defect Analysis](./11-deep-defect-analysis.md) | Second exhaustive pass: **eight further defects (D-10…D-17)**, three more severe than anything in doc 01 — including a data-loss bug and an injection vector. |
 
 ---
 
@@ -67,6 +69,37 @@ so a session death strands the flag and permanently blocks that vehicle; and the
 compensating handler resets the flag using a variable that is true for **both**
 racers, so a losing request that errors releases the winner's claim mid-flight.
 
+### And the response to it was worse than the bug
+
+A second, exhaustive pass ([doc 11](./11-deep-defect-analysis.md)) found what
+v5.51 did *instead* of checking the rowcount: it added compensating code that
+**deletes the surplus estimates** — cascading across five tables including
+`xxvps_po_distributions`, which holds **purchase-order distributions**. So
+procurement records are deleted to tidy up after a concurrency bug.
+
+Worse, the two branches disagree. With exactly two duplicates it deletes the
+*lowest* `est_hdr_id` (keeping the newest); with three or more it deletes
+everything *above* the lowest (keeping the oldest). Contradictory policies, so
+at least one branch is wrong by definition — and the survivor is chosen by id
+ordering, not by which estimate actually had work, approvals, or a purchase
+order against it.
+
+The full sequence: **one unchecked return value → duplicate estimates →
+destructive compensation → logging added to observe what the compensation was
+destroying (v5.54).** Four releases of increasing complexity downstream of a
+missing `SQL%ROWCOUNT` check.
+
+The target design deletes nothing. With a correct CAS the duplicate cannot
+exist, so the cleanup becomes dead code — removing it is a *consequence* of the
+fix, not a separate task.
+
+> ⚠️ **Action independent of the migration:** enumerate historical executions
+> from the v5.54 log lines (`'Deleting child records%'`) and reconcile the
+> deleted `est_hdr_id`s against purchase-order records. If any had PO
+> distributions, there is a live procurement reconciliation problem.
+
+---
+
 **This single defect drives four decisions:** CAS-with-rowcount transitions,
 lease-based recovery, an idempotency-key layer, and the transactional outbox.
 See [ADR-001…008](./02-target-architecture.md) and
@@ -106,7 +139,7 @@ You asked whether to use Hibernate. **Use all three, chosen per access pattern:*
 
 | Phase | Duration | Focus |
 |---|---|---|
-| 0 — Foundation | 6–8 wks | Infra, CI/CD, routing facade, CDC, Okta shadow, observability |
+| 0 — Foundation | **8–10 wks** | Infra, CI/CD, routing facade, CDC, Okta shadow, observability, **+ API adapter layer & 83-endpoint contract audit** (revised up — [doc 11 §D-15](./11-deep-defect-analysis.md)) |
 | 1 — Master data | 4 wks | Proves the stack end-to-end; delivers the caching win |
 | 2 — Inspection reads | 6 wks | Complex read model |
 | 3 — Inspection writes | 10 wks | **Highest risk** — the race, idempotency, outbox |
@@ -118,18 +151,46 @@ You asked whether to use Hibernate. **Use all three, chosen per access pattern:*
 
 ---
 
-## Two items needing action independent of the migration
+## Items needing action independent of the migration
 
-1. **Rotate the credential at `xxvps_ui_inspection_pkg.plb:193`.** An
+Ordered by urgency. The first three are live-system issues, not migration tasks.
+
+1. 🔴 **Reconcile the destructive estimate cleanup against procurement records.**
+   Enumerate historical executions via the v5.54 `log_info` messages
+   (`'Deleting child records%'`) and check whether any deleted `est_hdr_id` had
+   `xxvps_po_distributions` rows. If so, purchase-order linkage has been lost in
+   production. — [doc 11 §D-10](./11-deep-defect-analysis.md)
+
+2. 🔴 **Patch the three `DBMS_SCHEDULER` injection sites** (lines ~3866, 4228,
+   ~4950). HTTP query parameters (`stockNo`, `org`) are concatenated unescaped
+   into PL/SQL executed as scheduler jobs under the schema owner's privileges,
+   with **zero input validation anywhere in the package**. Validate at the ORDS
+   and PL/SQL layers, and escape at all three sites — matching what one site
+   already does for its other interpolated value. Also confirm whether ORDS
+   constrains `stockNo` before it reaches PL/SQL; that determines whether this is
+   an exploitable path today or a missing layer of defence.
+   — [doc 11 §D-11](./11-deep-defect-analysis.md)
+
+3. 🔴 **Rotate the credential at `xxvps_ui_inspection_pkg.plb:193`.** An
    `Authorization` value is present in source (commented out, replaced by a
    lookup in v5.30) and therefore in version-control history. Treat as
    compromised. — [§1.3 D-3](./01-current-state-analysis.md)
 
-2. **Validate Debezium/LogMiner support on your Oracle ATP tier in week one.**
+4. **Fix the `TRUNCATE`-and-rebuild window** in `insp_step_master_insert`.
+   Readers see empty operation-group tables mid-refresh, and a mid-loop failure
+   is unrecoverable. Interim: wrap in a rebuild-to-shadow-table-then-rename
+   pattern. — [doc 11 §D-12](./11-deep-defect-analysis.md)
+
+5. **Validate Debezium/LogMiner support on your Oracle ATP tier in week one.**
    The entire sync strategy depends on it, and it is a one-day question. If
    unsupported, the fallbacks are GoldenGate or a watermark poller — the latter
    being viable here only because the schema uses soft deletes throughout. This
    is the largest schedule risk in the plan. — [§4.6](./04-data-layer.md)
+
+6. **Obtain the ORDS module definitions.** The OpenAPI export is demonstrably
+   stale (9 endpoints declare no parameters; one omits a parameter its PL/SQL
+   requires). Since the React client will be generated from that contract, each
+   one needs verifying. — [doc 10](./10-api-surface-catalogue.md)
 
 ---
 
